@@ -1,0 +1,8 @@
+torch>=1.13
+numpy
+pandas
+scikit-learn
+pypots>=0.4
+benchpots>=0.4
+pygrinder
+tsdb
