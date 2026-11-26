@@ -11,62 +11,114 @@ adding any guidance computation at deployment**.
 
 ## Method
 
-PGD is a teacher–student distillation framework. A **frozen Meta Guidance (MG)
-teacher** is pre-trained first, then a **lightweight Transformer student** distills
-the teacher's structural guidance through two training-only heads. The teacher and
-heads are discarded at inference, so the deployed model is the plain Transformer.
+PGD is a teacher–student distillation framework that transfers both reconstruction
+knowledge and structural guidance from a pretrained **Meta Guidance (MG)** teacher to
+a lightweight **Transformer** student. Privileged guidance is available only during
+training; imputation is guidance-free at inference.
 
-### Teacher: Meta Guidance (MG)
+### Overview
 
-For each masked input, the MG teacher extracts two complementary structural signals:
-
-- **Non-stationary guidance (NSG)** — a temporal-proximity (trend) weight field,
-  produced by a projector over the instance-normalized signal.
-- **Periodic guidance (PG)** — a frequency weight field, derived from the top-k FFT
-  periods and a learned period projector.
-
-The two signals are fused and used for a guidance-weighted instance normalization,
-then fed to the teacher's Transformer encoder (with `2·d_model` channels) for
-reconstruction.
-
-### Student
-
-The student is a vanilla Transformer imputation encoder — `SaitsEmbedding` →
-`TransformerEncoder` → output projection — with `d_model` hidden channels and no
-guidance machinery, so it has a much smaller inference footprint than the teacher.
-
-### Training objective
-
-For `kd_mode="pgd"`:
+Given an incomplete multivariate time series `X^m` and its observation mask `M`, a
+frozen MG teacher `T` produces a guidance-fused reconstruction together with two
+guidance signals:
 
 ```
-L = L_task + λ_pred · L_pred + λ_guide · (L_NSG + L_PG) / 2
+( X̂^T, G_N^T, G_P^T ) = T( X^m, M )                       (1)
 ```
 
-- **`L_task`** (task reconstruction) — the student's own ORT + MIT objective,
-  computed with MAE over observed positions (ORT) and artificial-missing positions
-  (MIT).
-- **`L_pred`** (prediction distillation) — MSE between the student's reconstruction
-  and the frozen teacher's reconstruction, at the artificially-masked positions.
-- **`L_NSG` / `L_PG`** (structural guidance distillation) — MSE between the
-  student's guidance heads and the teacher's NSG / PG guidance, with **equal
-  weights**.
+where `G_N^T` characterizes time-varying temporal structures (non-stationary guidance)
+and `G_P^T` captures recurring temporal patterns (periodic guidance). In parallel, a
+trainable student `S` built on a standard Transformer backbone processes the same inputs:
 
-The two guidance heads are lightweight MLPs `Linear(d_model → 64) → ReLU →
-Linear(64 → N)` (with `N` the number of variables) attached to the student's hidden
-representation `H_s`. They are **training-only**: they exist solely to transfer
-structural knowledge, and are removed before deployment.
+```
+( X̂^S, H^S ) = S( X^m, M )                                 (2)
+```
 
-For `kd_mode="vanilla_kd"`, only `L_task + λ_pred · L_pred` is used — the
-prediction-only distillation baseline that isolates the contribution of the
-guidance term.
+where `X̂^S` is the student's reconstruction and `H^S` its hidden representation. Instead
+of replicating the teacher's guidance architecture, PGD attaches two lightweight
+auxiliary heads to `H^S` that predict the teacher's guidance. The student is trained with
+three complementary supervision sources: task reconstruction, prediction distillation,
+and structural guidance distillation.
 
-### Inference
+### Structural guidance distillation
 
-At inference the student runs alone: the teacher and both guidance heads are
-discarded. `build_deployment_model` exports the deployment graph, keeping only the
-student's encoder + output projection (663,815 parameters for the default
-configuration), so no guidance computation is added at deployment.
+**Student-side guidance prediction.** Two auxiliary heads `Q_N` and `Q_P` operate on `H^S`:
+
+```
+Ĝ_N^S = Q_N( H^S ),   Ĝ_P^S = Q_P( H^S )                   (3, 4)
+```
+
+They receive information only from `H^S` and do not feed their predictions back into the
+reconstruction pathway — their purpose is to make the student's representation encode the
+teacher's structure, not to guide the forward imputation.
+
+**Guidance-level supervision.** Before the loss, the teacher's guidance tensors are
+multiplied element-wise by the observation mask `M`, so the targets are zero at unobserved
+positions:
+
+```
+G̃_N^T = M ⊙ G_N^T,   G̃_P^T = M ⊙ G_P^T
+```
+
+The student predictions are *not* masked, and the distillation loss is computed over the
+full `[B, T, N]` tensor:
+
+```
+L_N = (1/BTN) Σ ( Ĝ_N^S − sg(G̃_N^T) )²                     (5)
+L_P = (1/BTN) Σ ( Ĝ_P^S − sg(G̃_P^T) )²                     (6)
+```
+
+where `sg(·)` is the stop-gradient (the teacher targets are fixed). At observed positions
+the heads reproduce the teacher guidance; at unobserved positions the zero targets pull
+the predictions toward zero. The guidance loss is the mean of the two terms:
+
+```
+L_guide = (L_N + L_P) / 2                                   (7)
+```
+
+### Joint training objective
+
+**Task reconstruction** uses the standard ORT + MIT objectives (MAE):
+
+```
+L_task = L_ORT + L_MIT                                     (8)
+       = (1/|Ω_obs|) Σ_{Ω_obs} |X̂_i^S − X_i^gt| + (1/|Ω|) Σ_Ω |X̂_i^S − X_i^gt|
+```
+
+**Prediction distillation** matches the student reconstruction to the frozen teacher's
+reconstruction on the masked entries:
+
+```
+L_pred = (1/|Ω|) Σ_Ω ‖ X̂_i^S − sg(X̂_i^T) ‖₂²              (9)
+```
+
+The complete PGD objective is:
+
+```
+L_PGD = L_task + λ_pred·L_pred + λ_guide·(L_N + L_P)       (10)
+```
+
+where `λ_pred` and `λ_guide` control prediction and guidance distillation (the 1/2 in
+Eq. 7 is absorbed into `λ_guide`). We use `λ_pred = 2.0`, `λ_guide = 2.0`. Throughout
+optimization the MG teacher stays frozen; the student backbone and both heads are
+jointly trained.
+
+`kd_mode="vanilla_kd"` drops the guidance term, keeping only `L_task + λ_pred·L_pred`,
+and serves as the prediction-only distillation baseline.
+
+### Guidance-free inference
+
+After distillation the teacher and both heads are discarded; the deployed model is the
+student backbone alone:
+
+```
+X̂ = S( X^m, M )                                            (11)
+```
+
+No teacher forward pass or guidance generation is needed at inference. Since the heads
+are training-only branches that do not participate in the reconstruction pathway, their
+removal leaves the student's forward computation unchanged. `build_deployment_model`
+exports this graph (encoder + output projection, 663,815 parameters by default).
 
 ## Installation
 
